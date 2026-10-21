@@ -1,0 +1,312 @@
+diff -ruN a/src/ActorManager.cpp b/src/ActorManager.cpp
+--- a/src/ActorManager.cpp
++++ b/src/ActorManager.cpp
+@@ -1,5 +1,6 @@
+ 
+ #include "ActorManager.h"
++#include "NPCExemptions.h"
+ #include "WeatherManager.h"
+ #include "dhdtOverrideManager.h"
+ #include "hdtDefaultBBP.h"
+@@ -136,6 +137,14 @@
+ 			return RE::BSEventNotifyControl::kContinue;
+ 		}
+ 
++		// NPC exemption check: skip SMP registration for blacklisted NPCs.
++		if (e->skeleton->GetUserData() && e->skeleton->GetUserData()->GetBaseObject()) {
++			auto bname = skyrim_cast<RE::TESFullName*>(e->skeleton->GetUserData()->GetBaseObject());
++			if (bname && NPCExemptions::instance()->isExempt(bname->GetFullName())) {
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		}
++
+ 		std::lock_guard<decltype(m_lock)> l(m_lock);
+ 		if (m_shutdown) {
+ 			return RE::BSEventNotifyControl::kContinue;
+@@ -238,6 +247,14 @@
+ 			return RE::BSEventNotifyControl::kContinue;
+ 		}
+ 
++		// NPC exemption check: skip SMP registration for blacklisted NPCs.
++		if (e->skeleton->GetUserData() && e->skeleton->GetUserData()->GetBaseObject()) {
++			auto bname = skyrim_cast<RE::TESFullName*>(e->skeleton->GetUserData()->GetBaseObject());
++			if (bname && NPCExemptions::instance()->isExempt(bname->GetFullName())) {
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		}
++
+ 		std::lock_guard<decltype(m_lock)> l(m_lock);
+ 		if (m_shutdown) {
+ 			return RE::BSEventNotifyControl::kContinue;
+@@ -286,6 +303,14 @@
+ 			return RE::BSEventNotifyControl::kContinue;
+ 		}
+ 
++		// NPC exemption check: skip SMP registration for blacklisted NPCs.
++		if (e->skeleton->GetUserData() && e->skeleton->GetUserData()->GetBaseObject()) {
++			auto bname = skyrim_cast<RE::TESFullName*>(e->skeleton->GetUserData()->GetBaseObject());
++			if (bname && NPCExemptions::instance()->isExempt(bname->GetFullName())) {
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		}
++
+ 		std::lock_guard<decltype(m_lock)> l(m_lock);
+ 		if (m_shutdown) {
+ 			return RE::BSEventNotifyControl::kContinue;
+diff -ruN a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -70,6 +70,8 @@
+ 	"${SOURCE_DIR}/WeatherManager.h"
+ 	"${SOURCE_DIR}/ActorManager.cpp"
+ 	"${SOURCE_DIR}/ActorManager.h"
++	"${SOURCE_DIR}/NPCExemptions.cpp"
++	"${SOURCE_DIR}/NPCExemptions.h"
+ 	"${SOURCE_DIR}/hdtSkyrimPhysicsWorld.cpp"
+ 	"${SOURCE_DIR}/hdtSkyrimPhysicsWorld.h"
+ 	"${SOURCE_DIR}/hdtPhysicsProfiler.cpp"
+diff -ruN a/src/Hooks.cpp b/src/Hooks.cpp
+--- a/src/Hooks.cpp
++++ b/src/Hooks.cpp
+@@ -6,6 +6,9 @@
+ //
+ #include <xbyak/xbyak.h>
+ 
++//
++#include <Windows.h>
++
+ namespace Hooks
+ {
+ 	void BSFaceGenNiNodeHooks::ProcessHeadPart(RE::BSFaceGenNiNode* const a_this, RE::BGSHeadPart* headPart, RE::NiNode* a_skeleton, bool a_unk)
+@@ -232,6 +235,31 @@
+ 		Events::Sources::FrameSyncEventSource::GetSingleton()->SendEvent(&framesyncEvent);
+ 	}
+ 
++	// See the comment on the declaration in Hooks.h for why this is a separate
++	// function. This one deliberately has no local C++ objects with destructors,
++	// which is what makes __try/__except legal here.
++	bool ActorEquipManagerHooks::CallOriginalSafe(
++		RE::ActorEquipManager* const a_this,
++		RE::Actor* a_actor,
++		RE::TESBoundObject* a_object,
++		RE::ExtraDataList* a_extraData,
++		std::uint32_t a_count,
++		const RE::BGSEquipSlot* a_slot,
++		bool a_queueEquip,
++		bool a_forceEquip,
++		bool a_playSounds,
++		bool a_applyNow,
++		const RE::BGSEquipSlot* a_slotToReplace)
++	{
++		__try {
++			return _func(a_this, a_actor, a_object, a_extraData, a_count, a_slot, a_queueEquip, a_forceEquip, a_playSounds, a_applyNow, a_slotToReplace);
++		} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
++			logger::warn("ActorEquipManagerHooks: caught access violation inside the original equip-manager call (a_this=0x{:X}, a_actor=0x{:X}); treating as failed.",
++				reinterpret_cast<uintptr_t>(a_this), reinterpret_cast<uintptr_t>(a_actor));
++			return false;
++		}
++	}
++
+ 	bool ActorEquipManagerHooks::func(
+ 		RE::ActorEquipManager* const a_this,
+ 		RE::Actor* a_actor,
+@@ -254,7 +282,7 @@
+ 		Events::Sources::ArmorDetachEventSource::GetSingleton()->SendEvent(&event);
+ 
+ 		//
+-		auto ret = _func(a_this, a_actor, a_object, a_extraData, a_count, a_slot, a_queueEquip, a_forceEquip, a_playSounds, a_applyNow, a_slotToReplace);
++		auto ret = CallOriginalSafe(a_this, a_actor, a_object, a_extraData, a_count, a_slot, a_queueEquip, a_forceEquip, a_playSounds, a_applyNow, a_slotToReplace);
+ 
+ 		//
+ 		event.hasDetached = true;
+@@ -266,6 +294,20 @@
+ 		return ret;
+ 	}
+ 
++	// See the comment on the declaration in Hooks.h for why this is a separate
++	// function. This one deliberately has no local C++ objects with destructors,
++	// which is what makes __try/__except legal here.
++	RE::NiAVObject* BipedAnimHooks::CallOriginalSafe(RE::BipedAnim* const a_this, RE::NiNode* armor, RE::BSFadeNode* skeleton, uint32_t a_unk1, void* a_unk2, void* a_unk3, void* a_unk4)
++	{
++		__try {
++			return _func(a_this, armor, skeleton, a_unk1, a_unk2, a_unk3, a_unk4);
++		} __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
++			logger::warn("BipedAnimHooks: caught access violation inside the original biped-attach call (a_this=0x{:X}, armor=0x{:X}, skeleton=0x{:X}); treating as failed attach.",
++				reinterpret_cast<uintptr_t>(a_this), reinterpret_cast<uintptr_t>(armor), reinterpret_cast<uintptr_t>(skeleton));
++			return nullptr;
++		}
++	}
++
+ 	RE::NiAVObject* BipedAnimHooks::func(RE::BipedAnim* const a_this, RE::NiNode* armor, RE::BSFadeNode* skeleton, uint32_t a_unk1, void* a_unk2, void* a_unk3, void* a_unk4)
+ 	{
+ 		Events::ArmorAttachEvent armorAtachEvent;
+@@ -306,7 +348,7 @@
+ 		}
+ 
+ 		//
+-		RE::NiAVObject* ret = _func(a_this, armor, skeleton, a_unk1, a_unk2, a_unk3, a_unk4);
++		RE::NiAVObject* ret = CallOriginalSafe(a_this, armor, skeleton, a_unk1, a_unk2, a_unk3, a_unk4);
+ 
+ 		//
+ 		if (ret) {
+diff -ruN a/src/Hooks.h b/src/Hooks.h
+--- a/src/Hooks.h
++++ b/src/Hooks.h
+@@ -140,6 +140,13 @@
+ 		using func_t = decltype(func);
+ 
+ 	private:
++		// SEH wrapper around _func. Kept as its own function (no local C++ objects
++		// with destructors) because MSVC forbids __try/__except in a function that
++		// also needs C++ object unwinding. On a crash inside the original call,
++		// this reports it and returns "failed" instead of taking the whole process
++		// down -- the same outcome the caller already treats as a normal failure.
++		static bool CallOriginalSafe(RE::ActorEquipManager* const, RE::Actor*, RE::TESBoundObject*, RE::ExtraDataList*, std::uint32_t, const RE::BGSEquipSlot*, bool, bool, bool, bool, const RE::BGSEquipSlot*);
++
+ 		static inline func_t* _func{ (func_t*)REL::VariantID(37945, 38901, 0x06411A0).address() };  // 0x0638190, 0x0670210, 0x06411A0 (SE/1.5.97.0, AE/1.6.640.0, VR/1.4.15.0)
+ 	};
+ 
+@@ -166,6 +173,18 @@
+ 		using func_t = decltype(func);
+ 
+ 	private:
++		// SEH wrapper around _func -- see the identical comment on
++		// ActorEquipManagerHooks::CallOriginalSafe above for why this has to be
++		// its own function. Confirmed necessary in practice: this specific call
++		// has crashed on a dynamically-spawned actor whose skeleton-attachment
++		// data contained small leftover integer values instead of real pointers
++		// (uninitialized/reused memory, not a normal dangling-pointer crash) --
++		// see crash logs 2026-09-24 06:06:55, 06:06:55 (nested), and 06:14:13.
++		// On a crash here, this reports it and returns nullptr, which the
++		// existing `if (ret)` check right after the call already treats as a
++		// normal failed attach.
++		static RE::NiAVObject* CallOriginalSafe(RE::BipedAnim* const, RE::NiNode*, RE::BSFadeNode*, uint32_t, void*, void*, void*);
++
+ 		static inline func_t* _func{ (func_t*)REL::VariantID(15535, 15712, 0x01DB9E0).address() };  // 0x01CAFB0, 0x01D83B0, 0x01DB9E0 (SE/1.5.97.0, AE/1.6.640.0, VR/1.4.15.0)
+ 	};
+ 
+diff -ruN a/src/NPCExemptions.cpp b/src/NPCExemptions.cpp
+--- a/src/NPCExemptions.cpp
++++ b/src/NPCExemptions.cpp
+@@ -0,0 +1,65 @@
++#include "NPCExemptions.h"
++
++#include <algorithm>
++#include <cctype>
++#include <filesystem>
++#include <fstream>
++
++namespace hdt
++{
++	void NPCExemptions::load()
++	{
++		m_patterns.clear();
++
++		const std::filesystem::path iniPath =
++			"Data/SKSE/Plugins/hdtSkinnedMeshConfigs/smpExemptions.ini";
++
++		std::ifstream file(iniPath);
++		if (!file.is_open()) {
++			logger::info("NPCExemptions: smpExemptions.ini not found - no exemptions loaded.");
++			return;
++		}
++
++		std::string line;
++		while (std::getline(file, line)) {
++			// strip carriage return
++			if (!line.empty() && line.back() == '\r')
++				line.pop_back();
++
++			// skip empty lines and comments
++			if (line.empty() || line[0] == '#' || line[0] == ';')
++				continue;
++
++			// normalise to lower-case for case-insensitive matching
++			std::string lower = line;
++			std::transform(lower.begin(), lower.end(), lower.begin(),
++				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++
++			m_patterns.push_back(std::move(lower));
++			logger::info("NPCExemptions: loaded exemption pattern \"{}\".", line);
++		}
++
++		logger::info("NPCExemptions: {} pattern(s) loaded.", m_patterns.size());
++	}
++
++	bool NPCExemptions::isExempt(const char* a_npcName) const
++	{
++		if (!a_npcName || m_patterns.empty())
++			return false;
++
++		// lower-case copy of the NPC name
++		std::string lower(a_npcName);
++		std::transform(lower.begin(), lower.end(), lower.begin(),
++			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++
++		for (const auto& pattern : m_patterns) {
++			if (lower.find(pattern) != std::string::npos) {
++				logger::info("NPCExemptions: exempting \"{}\" (matched pattern \"{}\").",
++					a_npcName, pattern);
++				return true;
++			}
++		}
++
++		return false;
++	}
++}
+diff -ruN a/src/NPCExemptions.h b/src/NPCExemptions.h
+--- a/src/NPCExemptions.h
++++ b/src/NPCExemptions.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include <string>
++#include <vector>
++
++namespace hdt
++{
++	/// @brief Singleton that loads smpExemptions.ini at startup and exposes a fast
++	///        case-insensitive substring check so the ActorManager can skip SMP
++	///        registration for known-problematic NPCs.
++	class NPCExemptions
++	{
++	public:
++		static NPCExemptions* instance()
++		{
++			static NPCExemptions s;
++			return &s;
++		}
++
++		/// @brief Read Data/SKSE/Plugins/hdtSkinnedMeshConfigs/smpExemptions.ini.
++		///        Call once from SKSEPlugin_Load, after loadConfig().
++		void load();
++
++		/// @brief Returns true if a_npcName contains any loaded exemption pattern
++		///        (case-insensitive substring match).
++		bool isExempt(const char* a_npcName) const;
++
++	private:
++		NPCExemptions() = default;
++		std::vector<std::string> m_patterns;
++	};
++}
+diff -ruN a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -7,6 +7,7 @@
+ #include "Validator/hdtAssetValidator.h"
+ #include "WeatherManager.h"
+ #include "config.h"
++#include "NPCExemptions.h"
+ #include "dhdtOverrideManager.h"
+ #include "dhdtPapyrusFunctions.h"
+ #include "hdtSkyrimPhysicsWorld.h"
+@@ -746,6 +747,8 @@
+ 	hdt::loadConfig();
+ 	hdt::logConfig();
+ 
++	hdt::NPCExemptions::instance()->load();
++
+ 	const auto messaging = SKSE::GetMessagingInterface();
+ 	if (!messaging->RegisterListener("SKSE", MessageHandler)) {
+ 		return false;

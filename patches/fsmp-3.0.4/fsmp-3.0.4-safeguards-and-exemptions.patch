@@ -1,0 +1,1668 @@
+diff -ruN a/src/ActorManager.cpp b/src/ActorManager.cpp
+--- a/src/ActorManager.cpp
++++ b/src/ActorManager.cpp
+@@ -1,5 +1,6 @@
+ 
+ #include "ActorManager.h"
++#include "NPCExemptions.h"
+ #include "WeatherManager.h"
+ #include "dhdtOverrideManager.h"
+ #include "hdtDefaultBBP.h"
+@@ -33,6 +34,33 @@
+ 		return false;
+ 	};
+ 
++	// Returns true when the actor currently has an active Invisibility magic effect --- i.e. the game is
++	// rendering it invisible. We test the effect archetype rather than the actor's alpha because alpha also
++	// dips during ordinary spawn/cell fade-in, which must NOT hide the hair. Inactive and dispelled effects
++	// are skipped so the result flips off the instant invisibility breaks (attacking, activating, etc.).
++	static bool actorHasActiveInvisibility(RE::Actor* actor)
++	{
++		if (!actor)
++			return false;
++
++		// AsMagicTarget() locates the MagicTarget subobject at the game-version-dependent runtime offset;
++		// the compile-time upcast (actor->GetActiveEffectList()) points into the wrong bytes and crashes.
++		auto* effects = actor->AsMagicTarget()->GetActiveEffectList();
++		if (!effects)
++			return false;
++
++		for (auto* ae : *effects) {
++			if (!ae || ae->flags.any(RE::ActiveEffect::Flag::kInactive, RE::ActiveEffect::Flag::kDispelled))
++				continue;
++
++			const auto* base = ae->GetBaseObject();
++			if (base && base->GetArchetype() == RE::EffectArchetype::kInvisibility)
++				return true;
++		}
++
++		return false;
++	}
++
+ 	class HairVisitor  // public RE::InventoryChanges::IItemChangeVisitor
+ 	{
+ 	public:
+@@ -109,6 +137,14 @@
+ 			return RE::BSEventNotifyControl::kContinue;
+ 		}
+ 
++		// NPC exemption check: skip SMP registration for blacklisted NPCs.
++		if (e->skeleton->GetUserData() && e->skeleton->GetUserData()->GetBaseObject()) {
++			auto bname = skyrim_cast<RE::TESFullName*>(e->skeleton->GetUserData()->GetBaseObject());
++			if (bname && NPCExemptions::instance()->isExempt(bname->GetFullName())) {
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		}
++
+ 		std::lock_guard<decltype(m_lock)> l(m_lock);
+ 		if (m_shutdown) {
+ 			return RE::BSEventNotifyControl::kContinue;
+@@ -132,6 +168,9 @@
+ 
+ 			skeleton.attachArmor(e->armorModel, e->attachedNode);
+ 		} else {
++			// e->armorModel comes from the engine and can be null. In that case, it's useless.
++			if (!e->armorModel)
++				return RE::BSEventNotifyControl::kContinue;
+ 			skeleton.addArmor(e->armorModel);
+ 		}
+ 
+@@ -208,6 +247,14 @@
+ 			return RE::BSEventNotifyControl::kContinue;
+ 		}
+ 
++		// NPC exemption check: skip SMP registration for blacklisted NPCs.
++		if (e->skeleton->GetUserData() && e->skeleton->GetUserData()->GetBaseObject()) {
++			auto bname = skyrim_cast<RE::TESFullName*>(e->skeleton->GetUserData()->GetBaseObject());
++			if (bname && NPCExemptions::instance()->isExempt(bname->GetFullName())) {
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		}
++
+ 		std::lock_guard<decltype(m_lock)> l(m_lock);
+ 		if (m_shutdown) {
+ 			return RE::BSEventNotifyControl::kContinue;
+@@ -216,7 +263,8 @@
+ 		fixArmorNameMaps();
+ 
+ 		auto& skeleton = getSkeletonData(e->skeleton);
+-		skeleton.npc = hdt::make_nismart(getNpcNode(e->skeleton));
++		// Non-lurker here (see above), so getNpcNode() would just re-find this same "NPC" node — reuse it.
++		skeleton.npc = hdt::make_nismart(npc);
+ 
+ 		skeleton.processGeometry(e->headNode, e->geometry);
+ 
+@@ -255,6 +303,14 @@
+ 			return RE::BSEventNotifyControl::kContinue;
+ 		}
+ 
++		// NPC exemption check: skip SMP registration for blacklisted NPCs.
++		if (e->skeleton->GetUserData() && e->skeleton->GetUserData()->GetBaseObject()) {
++			auto bname = skyrim_cast<RE::TESFullName*>(e->skeleton->GetUserData()->GetBaseObject());
++			if (bname && NPCExemptions::instance()->isExempt(bname->GetFullName())) {
++				return RE::BSEventNotifyControl::kContinue;
++			}
++		}
++
+ 		std::lock_guard<decltype(m_lock)> l(m_lock);
+ 		if (m_shutdown) {
+ 			return RE::BSEventNotifyControl::kContinue;
+@@ -363,6 +419,32 @@
+ 		return RE::PlayerCamera::GetSingleton()->cameraRoot.get();
+ 	}
+ 
++	void ActorManager::Skeleton::updateHairInvisibility(bool featureEnabled)
++	{
++		// Target state: hide only when the feature is on AND the owning actor is invisible. The caller also
++		// invokes us once with featureEnabled=false the frame the toggle is switched off, where hide stays
++		// false and we un-cull any parts a previous invisibility had hidden.
++		bool hide = false;
++		if (featureEnabled) {
++			const auto actor = skyrim_cast<RE::Actor*>(skeletonOwner.get());
++			hide = actorHasActiveInvisibility(actor);
++		}
++
++		for (auto& headPart : head.headParts) {
++			// Only FSMP-driven physics hair gets re-skinned in a way that escapes the invisibility shader;
++			// static face parts are left to the game. Skip parts with no live geometry.
++			if (!headPart.m_hasDynamicPhysics || !headPart.headPart)
++				continue;
++
++			// Already in the desired state: don't rewrite the flag (and never touch a part we didn't hide).
++			if (hide == headPart.hiddenForInvisibility)
++				continue;
++
++			headPart.headPart->SetAppCulled(hide);
++			headPart.hiddenForInvisibility = hide;
++		}
++	}
++
+ 	// @brief This function is called by different events, with different locking needs, and is therefore extracted from the events.
+ 	void ActorManager::setSkeletonsActive(const bool updateMetrics)
+ 	{
+@@ -392,6 +474,19 @@
+ 		const auto cameraOrientation = cameraTransform.rotate * RE::NiPoint3(0., 1., 0.);  // The camera matrix is relative to the world.
+ 		m_cameraPositionDuringFrame = cameraPosition;
+ 
++		// Precompute the screen-size threshold for this frame from the scene FOV (0 = feature disabled).
++		m_screenSizeThresholdScale = 0.f;
++		if (m_minScreenSizePercent > 0.f) {
++			if (auto* worldSceneGraph = RE::DrawWorld::GetSingleton().worldSceneGraph) {
++				const float cameraFOVDegrees = static_cast<RE::BSSceneGraph*>(worldSceneGraph)->GetRuntimeData().cameraFOV;
++				if (cameraFOVDegrees > 0.f && cameraFOVDegrees < 180.f) {
++					const float tanHalfFOV = std::tan(cameraFOVDegrees * std::numbers::pi_v<float> / 360.f);
++					const float fraction = m_minScreenSizePercent * 0.01f;  // percent -> fraction of screen height
++					m_screenSizeThresholdScale = fraction * fraction * tanHalfFOV * tanHalfFOV;
++				}
++			}
++		}
++
+ 		for (auto& skel : m_skeletons)
+ 			skel.calculateDistanceAndOrientationDifferenceFromSource(cameraPosition, cameraOrientation);
+ 
+@@ -426,12 +521,33 @@
+ 
+ 		activeSkeletons = 0;
+ 		const float minCullingDistance2 = m_minCullingDistance * m_minCullingDistance;
++
++		// Decide ONCE per frame whether to run the hair-invisibility pass, so a disabled feature costs
++		// nothing per skeleton beyond a predicted branch. We still run it for the single frame right after
++		// the toggle is switched off (m_hairInvisibilityEngaged was set last frame) to un-cull any hair we
++		// had hidden; from then on it stays off until re-enabled.
++		const bool doHairInvisibility = m_hideSMPHairWhenInvisible || m_hairInvisibilityEngaged;
++		m_hairInvisibilityEngaged = m_hideSMPHairWhenInvisible;
++
+ 		for (auto& i : m_skeletons) {
++			// Keep physics-hair visibility in sync with the actor's invisibility state. Runs for every
++			// skeleton (even budget-culled ones); the whole pass is skipped while the feature is off.
++			if (doHairInvisibility)
++				i.updateHairInvisibility(m_hideSMPHairWhenInvisible);
++
++			// When enabled, skip physics for dead non-player actors to save performance.
++			bool skipDeadActor = false;
++			if (m_skipDeadActors && !i.isPlayerCharacter()) {
++				const auto actor = skyrim_cast<RE::Actor*>(i.skeletonOwner.get());
++				if (actor && actor->IsDead())
++					skipDeadActor = true;
++			}
++
+ 			// Skeletons inside the minimum culling distance are kept active even when the budget cap
+ 			// is exceeded, so a shrinking auto-adjust cap can't strip physics from NPCs next to the camera.
+ 			const bool forceKeepNear = i.m_distanceFromCamera2 < minCullingDistance2;
+ 			const bool overBudget = activeSkeletons >= maxActiveSkeletons;
+-			if (!i.hasPhysics || !i.updateAttachedState(playerCell, overBudget && !forceKeepNear))
++			if (!i.hasPhysics || !i.updateAttachedState(playerCell, (overBudget && !forceKeepNear) || skipDeadActor))
+ 				continue;
+ 
+ 			activeSkeletons++;
+@@ -826,8 +942,7 @@
+ 
+ 	void ActorManager::Skeleton::addArmor(RE::NiNode* armorModel)
+ 	{
+-		if (armorModel)
+-			logBrokenNifOnce(armorModel->name.c_str(), armorModel);
++		logBrokenNifOnce(armorModel->name.c_str(), armorModel);
+ 
+ 		IDType id = armors.size() ? armors.back().id + 1 : 0;
+ 		auto prefix = armorPrefix(id);
+@@ -1046,6 +1161,21 @@
+ 		if (!skeleton3D || (camera && !camera->NodeInFrustum(skeleton3D)))
+ 			return false;
+ 
++		// Skip non-player skeletons whose projected bounding sphere is below the screen-size threshold.
++		// screenFraction < minFraction <=> r / (distance * tan(fov/2)) < fr <=> r^2 < fr^2 * distance^2 * tan(fov/2)^2
++		if (manager->m_screenSizeThresholdScale > 0.f) {
++			const auto& bound = skeleton3D->worldBound;
++			const auto cameraToBound = bound.center - manager->m_cameraPositionDuringFrame;
++			const float distanceToBound2 = cameraToBound.x * cameraToBound.x + cameraToBound.y * cameraToBound.y + cameraToBound.z * cameraToBound.z;
++
++			if (distanceToBound2 > bound.radius * bound.radius) {
++				// Use the nearest point on the sphere for a conservative size estimate.
++				const float visibleDistance = std::sqrt(distanceToBound2) - bound.radius;
++				if (bound.radius * bound.radius < manager->m_screenSizeThresholdScale * visibleDistance * visibleDistance)
++					return false;
++			}
++		}
++
+ 		RE::NiPoint3 hitLocation;
+ 		auto* obstacle = Actor_CalculateLOS(owner, &manager->m_cameraPositionDuringFrame, &hitLocation, 6.28f);
+ 		return !obstacle;  // If obstacle, we hit something on the path
+@@ -1343,7 +1473,7 @@
+ 									rootFadeNode->ProcessClone(c);
+ 									auto clonedRoot = static_cast<RE::BSFadeNode*>(clonedObj);
+ 
+-									// VR stuff probably still needed?
++									// NOTE: This is likely not needed due to: https://github.com/alandtse/CommonLibVR/commit/2f535530072827b8e8961f853232bec6b219ecff
+ 									// VR: NiSkinInstance::LinkObject fails to resolve internal bone refs,
+ 									// storing the bone name as a raw char* instead of a resolved NiNode*.
+ 									// Bone NiNodes are self-contained in the face geometry NIF, so resolve
+@@ -1362,7 +1492,7 @@
+ 											if (!grd.skinInstance || !grd.skinInstance->skinData)
+ 												continue;
+ 											std::uint32_t vrResolved = 0, vrFailed = 0;
+-											for (std::uint32_t bi = 0; bi < grd.skinInstance->skinData->bones; ++bi) {
++											for (std::uint32_t bi = 0; bi < grd.skinInstance->skinData->GetBoneCount(); ++bi) {
+ 												auto bone = grd.skinInstance->bones[bi];
+ 												if (!bone || isValidNiObject(bone))
+ 													continue;
+@@ -1418,7 +1548,7 @@
+ 		bool hasMerged = false;
+ 		bool hasRenames = false;
+ 
+-		for (uint32_t boneIdx = 0; boneIdx < geometry->GetGeometryRuntimeData().skinInstance->skinData->bones; boneIdx++) {
++		for (uint32_t boneIdx = 0; boneIdx < geometry->GetGeometryRuntimeData().skinInstance->skinData->GetBoneCount(); boneIdx++) {
+ 			RE::BSFixedString boneName("");
+ 
+ 			// skin the way the game does via FMD
+@@ -1432,7 +1562,7 @@
+ 				const auto& rd = origGeom->GetGeometryRuntimeData();
+ 				if (rd.skinInstance && reinterpret_cast<uintptr_t>(rd.skinInstance.get()) <= kCanonicalUserSpaceMax) {
+ 					auto skinData = rd.skinInstance->skinData.get();
+-					if (skinData && reinterpret_cast<uintptr_t>(skinData) <= kCanonicalUserSpaceMax && boneIdx < skinData->bones) {
++					if (skinData && reinterpret_cast<uintptr_t>(skinData) <= kCanonicalUserSpaceMax && boneIdx < skinData->GetBoneCount()) {
+ 						if (rd.skinInstance->bones && reinterpret_cast<uintptr_t>(rd.skinInstance->bones) <= kCanonicalUserSpaceMax) {
+ 							auto bone = rd.skinInstance->bones[boneIdx];
+ 							if (isValidNiObject(bone)) {
+@@ -1452,7 +1582,7 @@
+ 				const auto& activeSkin = geometry->GetGeometryRuntimeData().skinInstance;
+ 				if (activeSkin && reinterpret_cast<uintptr_t>(activeSkin.get()) <= kCanonicalUserSpaceMax) {
+ 					auto skinData = activeSkin->skinData.get();
+-					if (skinData && reinterpret_cast<uintptr_t>(skinData) <= kCanonicalUserSpaceMax && boneIdx < skinData->bones) {
++					if (skinData && reinterpret_cast<uintptr_t>(skinData) <= kCanonicalUserSpaceMax && boneIdx < skinData->GetBoneCount()) {
+ 						if (activeSkin->bones && reinterpret_cast<uintptr_t>(activeSkin->bones) <= kCanonicalUserSpaceMax) {
+ 							auto bone = activeSkin->bones[boneIdx];
+ 							if (isValidNiObject(bone)) {
+diff -ruN a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -12,8 +12,6 @@
+ 	"${SOURCE_DIR}/hdtSkinnedMesh/hdtBulletHelper.h"
+ 	"${SOURCE_DIR}/hdtSkinnedMesh/hdtCollider.cpp"
+ 	"${SOURCE_DIR}/hdtSkinnedMesh/hdtCollider.h"
+-	"${SOURCE_DIR}/hdtSkinnedMesh/hdtCollisionAlgorithm.cpp"
+-	"${SOURCE_DIR}/hdtSkinnedMesh/hdtCollisionAlgorithm.h"
+ 	"${SOURCE_DIR}/hdtSkinnedMesh/hdtConeTwistConstraint.cpp"
+ 	"${SOURCE_DIR}/hdtSkinnedMesh/hdtConeTwistConstraint.h"
+ 	"${SOURCE_DIR}/hdtSkinnedMesh/hdtConstraintGroup.h"
+@@ -54,6 +52,13 @@
+ 	"${SOURCE_DIR}/hdtForceUpdateList.h"
+ 	"${SOURCE_DIR}/config.cpp"
+ 	"${SOURCE_DIR}/config.h"
++	"${SOURCE_DIR}/GlobalConfig.cpp"
++	"${SOURCE_DIR}/GlobalConfig.h"
++	"${SOURCE_DIR}/SMPDebug.h"
++	"${SOURCE_DIR}/UI/FSMPMenu.cpp"
++	"${SOURCE_DIR}/UI/FSMPMenu.h"
++	"${SOURCE_DIR}/UI/Localization.cpp"
++	"${SOURCE_DIR}/UI/Localization.h"
+ 	"${SOURCE_DIR}/hdtSerialization.cpp"
+ 	"${SOURCE_DIR}/hdtSerialization.h"
+ 	"${SOURCE_DIR}/PluginAPI.h"
+@@ -65,6 +70,8 @@
+ 	"${SOURCE_DIR}/WeatherManager.h"
+ 	"${SOURCE_DIR}/ActorManager.cpp"
+ 	"${SOURCE_DIR}/ActorManager.h"
++	"${SOURCE_DIR}/NPCExemptions.cpp"
++	"${SOURCE_DIR}/NPCExemptions.h"
+ 	"${SOURCE_DIR}/hdtSkyrimPhysicsWorld.cpp"
+ 	"${SOURCE_DIR}/hdtSkyrimPhysicsWorld.h"
+ 	"${SOURCE_DIR}/hdtPhysicsProfiler.cpp"
+@@ -84,7 +91,51 @@
+ 	"${SOURCE_DIR}/XmlInspector/XmlInspector.hpp"
+ 	"${SOURCE_DIR}/XmlReader.h"
+ 	"${SOURCE_DIR}/XmlReader.cpp"
++	"${SOURCE_DIR}/Patterns/hdtXmlPatternExpander.h"
++	"${SOURCE_DIR}/Patterns/hdtXmlPatternExpander.cpp"
++	"${SOURCE_DIR}/Patterns/hdtPatternLibrary.h"
++	"${SOURCE_DIR}/Patterns/hdtPatternLibrary.cpp"
++	"${SOURCE_DIR}/hdtStringUtils.h"
+ 	"${SOURCE_DIR}/NetImmerseUtils.h"
++	"${SOURCE_DIR}/Validator/hdtAssetValidator.cpp"
++	"${SOURCE_DIR}/Validator/hdtAssetValidator.h"
++	"${SOURCE_DIR}/Validator/Config/hdtValidatorPaths.h"
++	"${SOURCE_DIR}/Validator/Schema/hdtXSDSchemaModel.h"
++	"${SOURCE_DIR}/Validator/Schema/hdtSCHSchemaModel.h"
++	"${SOURCE_DIR}/Validator/Schema/hdtNifSchema.cpp"
++	"${SOURCE_DIR}/Validator/Schema/hdtNifSchema.h"
++	"${SOURCE_DIR}/Validator/Parser/hdtXSDSchemaParser.cpp"
++	"${SOURCE_DIR}/Validator/Parser/hdtXSDSchemaParser.h"
++	"${SOURCE_DIR}/Validator/Parser/hdtSCHSchemaParser.cpp"
++	"${SOURCE_DIR}/Validator/Parser/hdtSCHSchemaParser.h"
++	"${SOURCE_DIR}/Validator/Parser/hdtNIFBinaryParser.cpp"
++	"${SOURCE_DIR}/Validator/Parser/hdtNIFBinaryParser.h"
++	"${SOURCE_DIR}/Validator/Validators/hdtNIFValidator.h"
++	"${SOURCE_DIR}/Validator/Validators/hdtNIFBoneRefValidator.cpp"
++	"${SOURCE_DIR}/Validator/Validators/hdtNIFBoneRefValidator.h"
++	"${SOURCE_DIR}/Validator/Validators/hdtXSDValidator.cpp"
++	"${SOURCE_DIR}/Validator/Validators/hdtXSDValidator.h"
++	"${SOURCE_DIR}/Validator/Validators/hdtSCHValidator.cpp"
++	"${SOURCE_DIR}/Validator/Validators/hdtSCHValidator.h"
++	"${SOURCE_DIR}/Validator/Validators/hdtNIFPhysicsXMLExtractor.cpp"
++	"${SOURCE_DIR}/Validator/Validators/hdtNIFStructureValidator.cpp"
++	"${SOURCE_DIR}/Validator/Improvers/hdtNIFBinaryIO.cpp"
++	"${SOURCE_DIR}/Validator/Improvers/hdtNIFBinaryIO.h"
++	"${SOURCE_DIR}/Validator/Improvers/hdtNIFOrphanedSkinImprover.cpp"
++	"${SOURCE_DIR}/Validator/Improvers/hdtNIFOrphanedSkinImprover.h"
++	"${SOURCE_DIR}/Validator/Improvers/hdtNIFSkinMeshValidator.cpp"
++	"${SOURCE_DIR}/Validator/Improvers/hdtNIFSkinMeshValidator.h"
++	"${SOURCE_DIR}/Validator/Utils/hdtConcurrencyUtils.h"
++	"${SOURCE_DIR}/Validator/Utils/hdtPhysicsXmlSource.h"
++	"${SOURCE_DIR}/Validator/Utils/hdtStringUtils.h"
++	"${SOURCE_DIR}/Validator/Utils/hdtTemplateDefaults.cpp"
++	"${SOURCE_DIR}/Validator/Utils/hdtTemplateDefaults.h"
++	"${SOURCE_DIR}/Validator/Utils/hdtTimeUtils.h"
++	"${SOURCE_DIR}/Validator/Utils/hdtXMLUtils.h"
++	"${SOURCE_DIR}/Validator/Utils/hdtNIFBinaryUtils.h"
++	"${SOURCE_DIR}/Validator/Utils/hdtNiflyShapeAudit.cpp"
++	"${SOURCE_DIR}/Validator/Utils/hdtNiflyShapeAudit.h"
++	"${SOURCE_DIR}/Validator/Utils/hdtValidatorFamily.h"
+ 	"${SOURCE_DIR}/main.h"
+ 	"${SOURCE_DIR}/main.cpp"
+ 	"${SOURCE_DIR}/PCH.h")
+@@ -141,16 +192,56 @@
+ 				"/permissive-" # Standards conformance
+ 				"/Zc:preprocessor" # Enable preprocessor conformance mode
+ 				"/bigobj" # Increase Number of Sections in .obj file
++				"/W4" # Elevated warnings: unreachable code (C4702), unused vars (C4189), etc.
++				"/wd4100" # Suppress: unreferenced formal parameter (pervasive in SKSE callbacks)
++				"/wd4201" # Suppress: nameless struct/union (used throughout CommonLibSSE)
+ 				"/WX" # Warnings as errors
+-				"$<$<CONFIG:DEBUG>:>"
++				"/external:anglebrackets" # Treat angle-bracket includes as external
++				"/external:W0" # No warnings from external headers (vcpkg, system)
++				"$<$<CONFIG:DEBUG>:/analyze;/analyze:external->" # Static analysis in Debug only; skip external headers
+ 				"$<$<OR:$<CONFIG:RELEASE>,$<CONFIG:PROFILE>>:/Zc:inline;/JMC-;/Ob3>")
+ 
+ 	target_link_options("${PROJECT_NAME}" PRIVATE "$<$<CONFIG:DEBUG>:/INCREMENTAL;/OPT:NOREF;/OPT:NOICF>"
+ 						"$<$<OR:$<CONFIG:RELEASE>,$<CONFIG:PROFILE>>:/INCREMENTAL:NO;/OPT:REF;/OPT:ICF;/DEBUG:FULL>")
+ endif()
+ 
+-target_include_directories("${PROJECT_NAME}" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/src" "${SOURCE_DIR}"
+-													 ${DETOURS_INCLUDE_DIRS} ${BULLET_INCLUDE_DIRS})
++# The SKSE Menu Framework SDK header (extern/SKSEMenuFramework/include) is vendored pristine. hdtSMP64 builds without
++# UNICODE, so its GetModuleHandle(L"...") resolves to GetModuleHandleA and rejects the wide literal. Patch it to the W
++# variant at configure time --- like the bullet3 port's string(REPLACE) mods --- writing the patched copy into the build
++# tree so the vendored file itself is never modified. FSMPMenu.cpp includes it.
++set(SMF_PATCHED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/SKSEMenuFramework")
++set(SMF_HEADER_SRC "${ROOT_DIR}/extern/SKSEMenuFramework/include/SKSEMenuFramework.h")
++# Re-run configure (regenerating the patched copy) whenever the vendored header changes, so a header update isn't
++# silently ignored until someone manually reconfigures.
++set_property(
++	DIRECTORY
++	APPEND
++	PROPERTY CMAKE_CONFIGURE_DEPENDS "${SMF_HEADER_SRC}")
++file(READ "${SMF_HEADER_SRC}" SMF_HEADER)
++string(REPLACE "GetModuleHandle(L\"SKSEMenuFramework\")" "GetModuleHandleW(L\"SKSEMenuFramework\")" SMF_HEADER
++			   "${SMF_HEADER}")
++# Fail loudly if a future vendored-header update drops the string we patch, instead of silently shipping the unpatched
++# wide-literal GetModuleHandle (which resolves to GetModuleHandleA in this non-UNICODE build and would make the
++# framework's module lookup fail at runtime). Guards against silent drift.
++string(FIND "${SMF_HEADER}" "GetModuleHandleW(L\"SKSEMenuFramework\")" SMF_PATCH_APPLIED)
++if(SMF_PATCH_APPLIED EQUAL -1)
++	message(
++		FATAL_ERROR
++			"SKSEMenuFramework.h: the GetModuleHandle(L\"SKSEMenuFramework\") string this build patches was not found "
++			"(the vendored header changed). Update the string(REPLACE) patch in src/CMakeLists.txt.")
++endif()
++file(WRITE "${SMF_PATCHED_DIR}/SKSEMenuFramework.h" "${SMF_HEADER}")
++
++target_include_directories(
++	"${PROJECT_NAME}" PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/src" "${SOURCE_DIR}" ${DETOURS_INCLUDE_DIRS}
++							  ${BULLET_INCLUDE_DIRS} ${RAPIDJSON_INCLUDE_DIRS} "${SMF_PATCHED_DIR}")
++
++# The vendored SDK header trips two /W4 warnings of its own (C4099 struct/class tag mismatch on ImGuiTextFilter; C5054
++# deprecated operator| between distinct ImGui enums). It is included only by FSMPMenu.cpp, so silence just those two
++# there; the rest of our /W4 /WX build stays strict. /utf-8 makes MSVC read this file's narrow string literals (the
++# native language names in the Language picker, e.g. "Français", "日本語") as UTF-8 both at compile and run time, matching
++# what ImGui expects.
++set_source_files_properties("${SOURCE_DIR}/UI/FSMPMenu.cpp" PROPERTIES COMPILE_OPTIONS "/wd4099;/wd5054;/utf-8")
+ 
+ set(SKSE_SUPPORT_XBYAK ON)
+ 
+@@ -193,6 +284,21 @@
+ find_package(spdlog CONFIG REQUIRED)
+ find_package(xbyak REQUIRED CONFIG)
+ find_package(TBB CONFIG REQUIRED)
++find_package(pugixml CONFIG REQUIRED)
++find_package(RapidJSON CONFIG REQUIRED) # configs.json (de)serialization in GlobalConfig.cpp
++find_package(miniz CONFIG REQUIRED) # zip the bug-report bundle (log + report + crashlog) in the menu
++
++# nifly (submodule: extern/nifly) — GPL-3.0 NIF library, Phase 0 of the nifly migration. It is built as its own separate
++# static library, so our strict warning settings (/W4 /WX) do NOT apply to it — those are attached only to our own
++# target. Linking against nifly (target_link_libraries below) automatically gives our code access to nifly's public
++# headers (include/ + external/). nifly's own tests are skipped: it only adds them when it is the top-level CMake
++# project, and here it is a subproject.
++set(BUILD_TESTING OFF)
++# nifly's include(CTest) declares an option named BUILD_TESTING. Under old CMake rules that declaration would ERASE the
++# value we just set on the line above, and CMake prints a warning about it. Forcing the newer rule (policy CMP0077)
++# makes the option respect the value we already set.
++set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
++add_subdirectory("${ROOT_DIR}/extern/nifly" "${CMAKE_CURRENT_BINARY_DIR}/extern/nifly" EXCLUDE_FROM_ALL)
+ 
+ include_directories(${BULLET_INCLUDE_DIRS})
+ 
+@@ -206,7 +312,10 @@
+ 			debug
+ 			${DETOURS_LIBRARY_DEBUG}
+ 			${BULLET_LIBRARIES}
+-			TBB::tbb)
++			TBB::tbb
++			pugixml::pugixml
++			miniz::miniz
++			nifly)
+ 
+ target_precompile_headers("${PROJECT_NAME}" PRIVATE "${SOURCE_DIR}/PCH.h")
+ 
+@@ -220,6 +329,34 @@
+ 	DESTINATION "/"
+ 	COMPONENT "pdbs")
+ 
++# Ship the default global config + in-game presets. These are deployed by `cmake --install` / CPack and by the CI
++# package step (.github/workflows/build.yml). They are deliberately NOT added to the dev POST_BUILD copy below: a normal
++# dev build only refreshes the DLL/PDB, so it never overwrites a configs.json the user has tuned in-game.
++install(
++	FILES "${ROOT_DIR}/configs/configs.json"
++	DESTINATION "SKSE/Plugins/hdtSkinnedMeshConfigs"
++	COMPONENT "main")
++# The FSMP logo shown in the in-game menu's status header (loaded at runtime via SKSEMenuFramework::LoadTexture).
++install(
++	FILES "${ROOT_DIR}/configs/FSMP.dds"
++	DESTINATION "SKSE/Plugins/hdtSkinnedMeshConfigs"
++	COMPONENT "main")
++install(
++	DIRECTORY "${ROOT_DIR}/configs/configsPresets"
++	DESTINATION "SKSE/Plugins/hdtSkinnedMeshConfigs"
++	COMPONENT "main")
++install(
++	DIRECTORY "${ROOT_DIR}/configs/localization"
++	DESTINATION "SKSE/Plugins/hdtSkinnedMeshConfigs"
++	COMPONENT "main")
++# The config menu's monospace font for its Output / log panels. It installs into the SKSE Menu Framework's own font
++# folder (Data/SKSE/Plugins/Fonts) --- NOT hdtSkinnedMeshConfigs --- because the framework is what scans that folder and
++# bakes the face; the menu then selects it by name via SKSEMenuFramework::PushFont.
++install(
++	FILES "${ROOT_DIR}/configs/fonts/FSMPMono.ttf" "${ROOT_DIR}/configs/fonts/FSMPMono.LICENSE.txt"
++	DESTINATION "SKSE/Plugins/Fonts"
++	COMPONENT "main")
++
+ if("${COPY_OUTPUT}")
+ 	add_custom_command(
+ 		TARGET "${PROJECT_NAME}"
+diff -ruN a/src/Hooks.cpp b/src/Hooks.cpp
+--- a/src/Hooks.cpp
++++ b/src/Hooks.cpp
+@@ -348,15 +348,21 @@
+ 		DetourAttach((PVOID*)&_SetBoneName, (PVOID)SetBoneName_Hook);
+ 	}
+ 
+-	void Install()
++	void InstallHighPriority()
+ 	{
+-		logger::trace("Hooking...");
++		logger::trace("Installing high-priority hooks...");
+ 
+-		// generic hooks
+-		BSFaceGenNiNodeHooks::Hook();
+ 		MainHooks::Hook();
+ 
+-		//
++		logger::trace("...success");
++	}
++
++	void InstallLowPriority()
++	{
++		logger::trace("Installing low-priority hooks...");
++
++		BSFaceGenNiNodeHooks::Hook();
++
+ 		DetourTransactionBegin();
+ 		DetourUpdateThread(GetCurrentThread());
+ 		ActorEquipManagerHooks::Hook();
+@@ -366,13 +372,11 @@
+ 
+ 		DetourTransactionCommit();
+ 
+-		//
+ 		DetourTransactionBegin();
+ 		DetourUpdateThread(GetCurrentThread());
+ 		BipedAnimHooks::Hook();
+ 		DetourTransactionCommit();
+ 
+-		//
+ 		logger::trace("...success");
+ 	}
+ }
+diff -ruN a/src/Hooks.h b/src/Hooks.h
+--- a/src/Hooks.h
++++ b/src/Hooks.h
+@@ -166,5 +166,9 @@
+ 		static inline func_t* _func{ (func_t*)REL::VariantID(15535, 15712, 0x01DB9E0).address() };  // 0x01CAFB0, 0x01D83B0, 0x01DB9E0 (SE/1.5.97.0, AE/1.6.640.0, VR/1.4.15.0)
+ 	};
+ 
+-	void Install();
++	// Intended for hooks that may get drowned out by other mods.
++	// In this case, MainHooks->UpdateHook1 was somehow being disabled by another mod
++	void InstallHighPriority();
++
++	void InstallLowPriority();
+ }
+diff -ruN a/src/NPCExemptions.cpp b/src/NPCExemptions.cpp
+--- a/src/NPCExemptions.cpp
++++ b/src/NPCExemptions.cpp
+@@ -0,0 +1,65 @@
++#include "NPCExemptions.h"
++
++#include <algorithm>
++#include <cctype>
++#include <filesystem>
++#include <fstream>
++
++namespace hdt
++{
++	void NPCExemptions::load()
++	{
++		m_patterns.clear();
++
++		const std::filesystem::path iniPath =
++			"Data/SKSE/Plugins/hdtSkinnedMeshConfigs/smpExemptions.ini";
++
++		std::ifstream file(iniPath);
++		if (!file.is_open()) {
++			logger::info("NPCExemptions: smpExemptions.ini not found - no exemptions loaded.");
++			return;
++		}
++
++		std::string line;
++		while (std::getline(file, line)) {
++			// strip carriage return
++			if (!line.empty() && line.back() == '\r')
++				line.pop_back();
++
++			// skip empty lines and comments
++			if (line.empty() || line[0] == '#' || line[0] == ';')
++				continue;
++
++			// normalise to lower-case for case-insensitive matching
++			std::string lower = line;
++			std::transform(lower.begin(), lower.end(), lower.begin(),
++				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++
++			m_patterns.push_back(std::move(lower));
++			logger::info("NPCExemptions: loaded exemption pattern \"{}\".", line);
++		}
++
++		logger::info("NPCExemptions: {} pattern(s) loaded.", m_patterns.size());
++	}
++
++	bool NPCExemptions::isExempt(const char* a_npcName) const
++	{
++		if (!a_npcName || m_patterns.empty())
++			return false;
++
++		// lower-case copy of the NPC name
++		std::string lower(a_npcName);
++		std::transform(lower.begin(), lower.end(), lower.begin(),
++			[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
++
++		for (const auto& pattern : m_patterns) {
++			if (lower.find(pattern) != std::string::npos) {
++				logger::info("NPCExemptions: exempting \"{}\" (matched pattern \"{}\").",
++					a_npcName, pattern);
++				return true;
++			}
++		}
++
++		return false;
++	}
++}
+diff -ruN a/src/NPCExemptions.h b/src/NPCExemptions.h
+--- a/src/NPCExemptions.h
++++ b/src/NPCExemptions.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include <string>
++#include <vector>
++
++namespace hdt
++{
++	/// @brief Singleton that loads smpExemptions.ini at startup and exposes a fast
++	///        case-insensitive substring check so the ActorManager can skip SMP
++	///        registration for known-problematic NPCs.
++	class NPCExemptions
++	{
++	public:
++		static NPCExemptions* instance()
++		{
++			static NPCExemptions s;
++			return &s;
++		}
++
++		/// @brief Read Data/SKSE/Plugins/hdtSkinnedMeshConfigs/smpExemptions.ini.
++		///        Call once from SKSEPlugin_Load, after loadConfig().
++		void load();
++
++		/// @brief Returns true if a_npcName contains any loaded exemption pattern
++		///        (case-insensitive substring match).
++		bool isExempt(const char* a_npcName) const;
++
++	private:
++		NPCExemptions() = default;
++		std::vector<std::string> m_patterns;
++	};
++}
+diff -ruN a/src/hdtForceUpdateList.cpp b/src/hdtForceUpdateList.cpp
+--- a/src/hdtForceUpdateList.cpp
++++ b/src/hdtForceUpdateList.cpp
+@@ -1,92 +1,93 @@
+ #include "hdtForceUpdateList.h"
+ 
+-hdt::ForceUpdateList* hdt::ForceUpdateList::GetSingleton()
+-{
+-	static ForceUpdateList g_forceUpdateNode;
+-	return &g_forceUpdateNode;
+-}
++static std::unordered_set<RE::BSFixedString, RE::BSCRC32_<RE::BSFixedString>> nodes = {
++	"WeaponAxe",
++	"WeaponMace",
++	"WeaponSword",
++	"WeaponDagger",
++	"WeaponBack",
++	"WeaponBow",
++	"QUIVER",
++	"WeaponAxeLeft",
++	"WeaponMaceLeft",
++	"WeaponSwordLeft",
++	"WeaponDaggerLeft",
++	"ShieldBack",
++	"WeaponStaff",
++	"WeaponStaffLeft"
++};
++
++static std::unordered_set<RE::BSFixedString, RE::BSCRC32_<RE::BSFixedString>> nodes_mov = {
++	"MOV WeaponAxeDefault",
++	"MOV WeaponAxeLeftDefault",
++	"MOV WeaponAxeReverse",
++	"MOV WeaponAxeLeftReverse",
++	"MOV WeaponAxeOnBack",
++	"MOV WeaponAxeLeftOnBack",
++	"MOV WeaponMaceDefault",
++	"MOV WeaponMaceLeftDefault",
++	"MOV WeaponSwordDefault",
++	"MOV WeaponSwordLeftDefault",
++	"MOV WeaponSwordOnBack",
++	"MOV WeaponSwordLeftOnBack",
++	"MOV WeaponSwordSWP",
++	"MOV WeaponSwordLeftSWP",
++	"MOV WeaponSwordFSM",
++	"MOV WeaponSwordLeftFSM",
++	"MOV WeaponSwordLeftHip",
++	"MOV WeaponSwordLeftLeftHip",
++	"MOV WeaponSwordNMD",
++	"MOV WeaponSwordLeftNMD",
++	"MOV WeaponDaggerDefault",
++	"MOV WeaponDaggerLeftDefault",
++	"MOV WeaponDaggerBackHip",
++	"MOV WeaponDaggerLeftBackHip",
++	"MOV WeaponDaggerAnkle",
++	"MOV WeaponDaggerLeftAnkle",
++	"MOV WeaponBackDefault",
++	"MOV WeaponBackSWP",
++	"MOV WeaponBackFSM",
++	"MOV WeaponBackAxeMaceDefault",
++	"MOV WeaponBackAxeMaceSWP",
++	"MOV WeaponBackAxeMaceFSM",
++	"MOV WeaponStaffDefault",
++	"MOV WeaponStaffLeftDefault",
++	"MOV WeaponBowDefault",
++	"MOV WeaponBowChesko",
++	"MOV WeaponBowBetter",
++	"MOV WeaponBowFSM",
++	"MOV WeaponCrossbowDefault",
++	"MOV WeaponCrossbowChesko",
++	"MOV QUIVERDefault",
++	"MOV QUIVERChesko",
++	"MOV QUIVERLeftHipBolt",
++	"MOV BOLTDefault",
++	"MOV BOLTChesko",
++	"MOV BOLTLeftHipBolt",
++	"MOV BOLTABQ",
++	"MOV ShieldBackDefault"
++};
+ 
+-int hdt::ForceUpdateList::isAmong(const RE::BSFixedString& node_name)
++namespace hdt
+ {
+-	if (!node_name.contains("MOV")) {
+-		if (m_list.nodes.find(node_name) != m_list.nodes.end()) {
+-			return 1;
++	int GetForceUpdateTypeFromName(const RE::BSFixedString& a_node_name)
++	{
++		const std::string node_name = a_node_name.c_str();
++
++		// MOV-prefixed nodes → type 2
++		if (node_name.rfind("MOV", 0) == 0) {
++			if (nodes_mov.find(node_name) != nodes_mov.end()) {
++				return 2;
++			}
++
++			return 0;
+ 		}
+-	} else {
+-		if (m_list.nodes_mov.find(node_name) != m_list.nodes_mov.end()) {
+-			return 2;
++
++		// All other nodes → type 1
++		if (nodes.find(node_name) != nodes.end()) {
++			return 1;
+ 		}
+-	}
+-	return 0;
+-}
+ 
+-hdt::ForceUpdateList::ForceUpdateList()
+-{
+-	m_list.nodes = {
+-		"WeaponAxe",
+-		"WeaponMace",
+-		"WeaponSword",
+-		"WeaponDagger",
+-		"WeaponBack",
+-		"WeaponBow",
+-		"QUIVER",
+-		"WeaponAxeLeft",
+-		"WeaponMaceLeft",
+-		"WeaponSwordLeft",
+-		"WeaponDaggerLeft",
+-		"ShieldBack",
+-		"WeaponStaff",
+-		"WeaponStaffLeft"
+-	};
+-
+-	m_list.nodes_mov = {
+-		"MOV WeaponAxeDefault",
+-		"MOV WeaponAxeLeftDefault",
+-		"MOV WeaponAxeReverse",
+-		"MOV WeaponAxeLeftReverse",
+-		"MOV WeaponAxeOnBack",
+-		"MOV WeaponAxeLeftOnBack",
+-		"MOV WeaponMaceDefault",
+-		"MOV WeaponMaceLeftDefault",
+-		"MOV WeaponSwordDefault",
+-		"MOV WeaponSwordLeftDefault",
+-		"MOV WeaponSwordOnBack",
+-		"MOV WeaponSwordLeftOnBack",
+-		"MOV WeaponSwordSWP",
+-		"MOV WeaponSwordLeftSWP",
+-		"MOV WeaponSwordFSM",
+-		"MOV WeaponSwordLeftFSM",
+-		"MOV WeaponSwordLeftHip",
+-		"MOV WeaponSwordLeftLeftHip",
+-		"MOV WeaponSwordNMD",
+-		"MOV WeaponSwordLeftNMD",
+-		"MOV WeaponDaggerDefault",
+-		"MOV WeaponDaggerLeftDefault",
+-		"MOV WeaponDaggerBackHip",
+-		"MOV WeaponDaggerLeftBackHip",
+-		"MOV WeaponDaggerAnkle",
+-		"MOV WeaponDaggerLeftAnkle",
+-		"MOV WeaponBackDefault",
+-		"MOV WeaponBackSWP",
+-		"MOV WeaponBackFSM",
+-		"MOV WeaponBackAxeMaceDefault",
+-		"MOV WeaponBackAxeMaceSWP",
+-		"MOV WeaponBackAxeMaceFSM",
+-		"MOV WeaponStaffDefault",
+-		"MOV WeaponStaffLeftDefault",
+-		"MOV WeaponBowDefault",
+-		"MOV WeaponBowChesko",
+-		"MOV WeaponBowBetter",
+-		"MOV WeaponBowFSM",
+-		"MOV WeaponCrossbowDefault",
+-		"MOV WeaponCrossbowChesko",
+-		"MOV QUIVERDefault",
+-		"MOV QUIVERChesko",
+-		"MOV QUIVERLeftHipBolt",
+-		"MOV BOLTDefault",
+-		"MOV BOLTChesko",
+-		"MOV BOLTLeftHipBolt",
+-		"MOV BOLTABQ",
+-		"MOV ShieldBackDefault"
+-	};
++		return 0;
++	}
+ }
+diff -ruN a/src/hdtForceUpdateList.h b/src/hdtForceUpdateList.h
+--- a/src/hdtForceUpdateList.h
++++ b/src/hdtForceUpdateList.h
+@@ -2,20 +2,5 @@
+ 
+ namespace hdt
+ {
+-	class ForceUpdateList
+-	{
+-		typedef struct
+-		{
+-			std::unordered_set<RE::BSFixedString> nodes;
+-			std::unordered_set<RE::BSFixedString> nodes_mov;
+-		} nodeList_t;
+-
+-	public:
+-		static ForceUpdateList* GetSingleton();
+-		int isAmong(const RE::BSFixedString& node_name);
+-
+-	private:
+-		ForceUpdateList();
+-		nodeList_t m_list;
+-	};
++	int GetForceUpdateTypeFromName(const RE::BSFixedString& node_name);
+ }
+diff -ruN a/src/hdtSkinnedMesh/hdtBulletHelper.h b/src/hdtSkinnedMesh/hdtBulletHelper.h
+--- a/src/hdtSkinnedMesh/hdtBulletHelper.h
++++ b/src/hdtSkinnedMesh/hdtBulletHelper.h
+@@ -3,6 +3,7 @@
+ #include <btBulletCollisionCommon.h>
+ #include <btBulletDynamicsCommon.h>
+ 
++#include <algorithm>
+ #include <bit>
+ #include <cassert>
+ #include <cfloat>
+@@ -138,6 +139,11 @@
+ 		return std::bit_floor(lim);
+ 	}
+ 
++	inline btScalar clampScalar(btScalar value, btScalar low, btScalar high)
++	{
++		return std::clamp(value, low, high);
++	}
++
+ 	ATTRIBUTE_ALIGNED16(class)
+ 	btQsTransform
+ 	{
+diff -ruN a/src/hdtSkinnedMesh/hdtCollider.h b/src/hdtSkinnedMesh/hdtCollider.h
+--- a/src/hdtSkinnedMesh/hdtCollider.h
++++ b/src/hdtSkinnedMesh/hdtCollider.h
+@@ -5,7 +5,7 @@
+ 
+ namespace hdt
+ {
+-	static const int MaxCollisionPairs = 4024;
++	static const int MaxCollisionPairs = 6024;
+ 
+ 	struct alignas(16) Collider
+ 	{
+diff -ruN a/src/hdtSkinnedMesh/hdtSkinnedMeshAlgorithm.cpp b/src/hdtSkinnedMesh/hdtSkinnedMeshAlgorithm.cpp
+--- a/src/hdtSkinnedMesh/hdtSkinnedMeshAlgorithm.cpp
++++ b/src/hdtSkinnedMesh/hdtSkinnedMeshAlgorithm.cpp
+@@ -263,9 +263,14 @@
+ 
+ 		int operator()()
+ 		{
+-			std::vector<std::pair<ColliderTree*, ColliderTree*>> pairs;
+-			pairs.reserve(this->c0->colliders.size() + this->c1->colliders.size());
++			thread_local std::vector<std::pair<ColliderTree*, ColliderTree*>> pairs;
++			pairs.clear();
++
++			if (pairs.capacity() < 256)
++				pairs.reserve(256);
++
+ 			this->c0->checkCollisionL(this->c1, pairs);
++
+ 			if (pairs.empty())
+ 				return 0;
+ 
+@@ -326,7 +331,7 @@
+ 
+ 			if (pairs.size() >= 32)
+ 				// isolate: thread parked here waiting for inner work must not steal an outer
+-				// processCollision task — that would alias thread_local MergeBuffer/listA/listB.
++				// Note: If this is ever changed from isolate, you'll need to review tons of thread_local usage!
+ 				tbb::this_task_arena::isolate([&] { tbb::parallel_for_each(pairs.begin(), pairs.end(), func); });
+ 			else
+ 				for (auto& i : pairs) func(i);
+diff -ruN a/src/hdtSkinnedMesh/hdtSkinnedMeshWorld.cpp b/src/hdtSkinnedMesh/hdtSkinnedMeshWorld.cpp
+--- a/src/hdtSkinnedMesh/hdtSkinnedMeshWorld.cpp
++++ b/src/hdtSkinnedMesh/hdtSkinnedMeshWorld.cpp
+@@ -4,7 +4,8 @@
+ #include "hdtSkinnedMeshAlgorithm.h"
+ #include "hdtSkyrimPhysicsWorld.h"
+ #include "hdtSkyrimSystem.h"
+-#include <random>
++#include <algorithm>
++#include <cmath>
+ #include <thread>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -150,7 +151,7 @@
+ 	{
+ 		applyGravity();
+ 		if (hdt::SkyrimPhysicsWorld::get()->m_enableWind)
+-			applyWind();
++			applyWind(remainingTimeStep);
+ 
+ 		while (remainingTimeStep > fixedTimeStep) {
+ 			internalSingleStepSimulation(fixedTimeStep);
+@@ -223,18 +224,76 @@
+ 		btDiscreteDynamicsWorldMt::applyGravity();
+ 	}
+ 
+-	void SkinnedMeshWorld::applyWind()
++	void SkinnedMeshWorld::applyWind(btScalar timeStep)
+ 	{
++		constexpr btScalar kMaxFrameStep = 0.1f;
++		constexpr btScalar kTimeWrap = 4096.0f;
++		constexpr btScalar kResponseToBodyVelocity = 0.08f;
++		constexpr btScalar kGustSpeedPerForce = 7.0f;
++		constexpr btScalar kMinGustSpeed = 180.0f;
++		constexpr btScalar kMaxGustSpeed = 1200.0f;
++		constexpr btScalar kCrosswindTimeScale = 0.004f;
++		constexpr btScalar kVerticalPhaseScale = 0.006f;
++		constexpr btScalar kPressureCenterOffset = 0.8f;
++
++		BT_PROFILE("HDTSMP_applyWind");
++
++		const btScalar windMagnitude = m_windSpeed.length();
++		if (btFuzzyZero(windMagnitude))
++			return;
++
++		m_windTime += clampScalar(timeStep, 0.0f, kMaxFrameStep);
++		if (m_windTime > kTimeWrap)
++			m_windTime -= kTimeWrap;
++
++		const btVector3 windDirection = m_windSpeed / windMagnitude;
++		const btVector3 up(0.0f, 0.0f, 1.0f);
++		btVector3 side = windDirection.cross(up);
++		if (btFuzzyZero(side.length2())) {
++			side = btVector3(1.0f, 0.0f, 0.0f);
++		} else {
++			side.normalize();
++		}
++
++		const btScalar gustSpeed = clampScalar(windMagnitude * kGustSpeedPerForce, kMinGustSpeed, kMaxGustSpeed);
++
+ 		for (auto& i : m_systems) {
+ 			auto system = static_cast<SkyrimSystem*>(i.get());
+ 			if (btFuzzyZero(system->m_windFactor))  // skip any systems that aren't affected by wind
+ 				continue;
+ 			for (auto& j : i->m_bones) {
+ 				auto body = &j->m_rig;
+-				if (!body->isStaticOrKinematicObject() && j->m_windFactor != 0.0f && (rand() % 5))  // apply randomly 80% of the time to desync wind across bones
+-				{
+-					body->applyCentralForce(m_windSpeed * j->m_windFactor * system->m_windFactor);
+-				}
++				if (body->isStaticOrKinematicObject() || btFuzzyZero(j->m_windFactor))
++					continue;
++
++				const btScalar windFactor = j->m_windFactor * system->m_windFactor;
++				const btVector3 origin = body->getWorldTransform().getOrigin();
++				// Move gust phases downwind so stronger wind carries the same gust across bones faster
++				const btScalar advectedTime = m_windTime - origin.dot(windDirection) / gustSpeed - origin.dot(side) * kCrosswindTimeScale;
++				const btScalar verticalPhase = origin.getZ() * kVerticalPhaseScale;
++
++				const btScalar longGust = std::sin(advectedTime * 0.55f + verticalPhase * 0.35f);
++				const btScalar midGust = std::sin(advectedTime * 1.35f + verticalPhase + longGust * 0.5f);
++				const btScalar flutter = std::sin(advectedTime * 4.15f + verticalPhase * 2.2f + midGust);
++				const btScalar gustPulse = 0.5f + 0.5f * std::sin(advectedTime * 0.85f + verticalPhase * 0.6f);
++				const btScalar gustBurst = gustPulse * gustPulse;
++				const btScalar gustScale = clampScalar(0.68f + longGust * 0.18f + midGust * 0.12f + flutter * 0.06f + gustBurst * 0.45f, 0.35f, 1.55f);
++
++				const btScalar relativeScale = clampScalar((m_windSpeed - body->getLinearVelocity() * kResponseToBodyVelocity).dot(windDirection) / windMagnitude,
++					0.0f,
++					1.4f);
++
++				const btScalar baseMagnitude = windMagnitude * windFactor;
++				const btScalar sidewaysFlutter = (midGust * 0.13f + flutter * 0.06f + gustBurst * 0.04f) * baseMagnitude;
++				const btScalar verticalFlutter = (std::sin(advectedTime * 1.9f + verticalPhase * 1.4f) * 0.018f + flutter * 0.01f) * baseMagnitude;
++
++				const btVector3 windForce =
++					m_windSpeed * windFactor * gustScale * relativeScale +
++					side * sidewaysFlutter +
++					up * verticalFlutter;
++
++				const btVector3 pressureOffset = (side * midGust + up * (0.35f + flutter * 0.25f)) * kPressureCenterOffset;
++				body->applyForce(windForce, pressureOffset);
+ 			}
+ 		}
+ 	}
+diff -ruN a/src/hdtSkinnedMesh/hdtSkinnedMeshWorld.h b/src/hdtSkinnedMesh/hdtSkinnedMeshWorld.h
+--- a/src/hdtSkinnedMesh/hdtSkinnedMeshWorld.h
++++ b/src/hdtSkinnedMesh/hdtSkinnedMeshWorld.h
+@@ -50,7 +50,7 @@
+ 		}
+ 
+ 		void applyGravity() override;
+-		void applyWind();
++		void applyWind(btScalar timeStep);
+ 
+ 		void predictUnconstraintMotion(btScalar timeStep) override;
+ 		void integrateTransforms(btScalar timeStep) override;
+@@ -60,7 +60,8 @@
+ 
+ 		std::vector<RE::BSTSmartPointer<SkinnedMeshSystem>> m_systems;
+ 
+-		btVector3 m_windSpeed;  // world windspeed
++		btVector3 m_windSpeed;       // world windspeed
++		btScalar m_windTime = 0.0f;  // wind simulation clock
+ 
+ 	private:
+ 		std::vector<SkinnedMeshBody*> _bodies;
+diff -ruN a/src/hdtSkyrimBone.cpp b/src/hdtSkyrimBone.cpp
+--- a/src/hdtSkyrimBone.cpp
++++ b/src/hdtSkyrimBone.cpp
+@@ -17,7 +17,7 @@
+ 		for (auto i = node; i; i = i->parent)
+ 			++m_depth;
+ 
+-		this->m_forceUpdateType = hdt::ForceUpdateList::GetSingleton()->isAmong(m_name);
++		this->m_forceUpdateType = GetForceUpdateTypeFromName(m_name);
+ 	}
+ 
+ 	void SkyrimBone::readTransform(float timeStep)
+diff -ruN a/src/main.cpp b/src/main.cpp
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -2,15 +2,25 @@
+ #include "Events.h"
+ #include "Hooks.h"
+ #include "PluginInterfaceImpl.h"
++#include "SMPDebug.h"
++#include "UI/FSMPMenu.h"
++#include "Validator/hdtAssetValidator.h"
+ #include "WeatherManager.h"
+ #include "config.h"
++#include "NPCExemptions.h"
+ #include "dhdtOverrideManager.h"
+ #include "dhdtPapyrusFunctions.h"
+ #include "hdtSkyrimPhysicsWorld.h"
+ 
++#include <atomic>
+ #include <charconv>
++#include <cstdarg>
+ #include <cstdint>
++#include <cstring>
++#include <deque>
++#include <mutex>
+ #include <string_view>
++#include <thread>
+ 
+ namespace
+ {
+@@ -46,84 +56,22 @@
+ 	}
+ }
+ 
+-RE::NiSourceTexturePtr* GetTextureFromIndex(RE::BSLightingShaderMaterial* material, std::uint32_t index)
++namespace
+ {
+-	switch (index) {
+-	case RE::BSTextureSet::Texture::kDiffuse:
+-		return std::addressof(material->diffuseTexture);
+-	case RE::BSTextureSet::Texture::kNormal:
+-		return std::addressof(material->normalTexture);
+-	case RE::BSTextureSet::Texture::kEnvironmentMask:
+-		{
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialFacegen*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->subsurfaceTexture);
+-			}
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kGlowMap) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialFacegen*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->subsurfaceTexture);
+-			}
+-			return std::addressof(material->rimSoftLightingTexture);
+-		}
+-		break;
+-	case RE::BSTextureSet::Texture::kGlowMap:
+-		{
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialFacegen*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->detailTexture);
+-			}
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kParallax) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialParallax*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->heightTexture);
+-			}
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kParallax || material->GetFeature() == RE::BSShaderMaterial::Feature::kParallaxOcc) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialParallaxOcc*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->heightTexture);
+-			}
+-		}
+-		break;
+-	case RE::BSTextureSet::Texture::kHeight:
+-		{
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kEye) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialEye*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->envTexture);
+-			}
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kEnvironmentMap) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialEnvmap*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->envTexture);
+-			}
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kMultilayerParallax) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialMultiLayerParallax*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->envTexture);
+-			}
+-		}
+-		break;
+-	case RE::BSTextureSet::Texture::kEnvironment:
+-		{
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kEye) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialEye*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->envMaskTexture);
+-			}
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kEnvironmentMap) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialEnvmap*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->envTexture);
+-			}
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kMultilayerParallax) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialMultiLayerParallax*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->envMaskTexture);
+-			}
+-		}
+-		break;
+-	case RE::BSTextureSet::Texture::kMultilayer:
+-		{
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialFacegen*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->tintTexture);
+-			}
+-			if (material->GetFeature() == RE::BSShaderMaterial::Feature::kMultilayerParallax) {
+-				return std::addressof(static_cast<RE::BSLightingShaderMaterialMultiLayerParallax*>(static_cast<RE::BSLightingShaderMaterialBase*>(material))->layerTexture);
+-			}
+-		}
+-		break;
+-	case RE::BSTextureSet::Texture::kBacklightMask:
+-		return std::addressof(material->specularBackLightingTexture);
+-		break;
++	// One node-dump line: to the log (as before) AND to the menu's Output panel, so the `smp dumptree`
++	// content itself is readable in the configuration menu without opening the log file.
++	template <typename... Args>
++	void dumpLine(fmt::format_string<Args...> fmtStr, Args&&... args)
++	{
++		std::string line = fmt::format(fmtStr, std::forward<Args>(args)...);
++		logger::info("{}", line);
++		hdt::menuConsoleAppendLines(line);
+ 	}
+-
+-	return nullptr;
+ }
+ 
+ void DumpNodeChildren(RE::NiAVObject* node)
+ {
+-	logger::info(
++	dumpLine(
+ 		"{} {} [{:.2f}, {:.2f}, {:.2f}]",
+ 		node->GetRTTI()->name,
+ 		node->name,
+@@ -133,7 +81,7 @@
+ 
+ 	if (node->extraDataSize > 0) {
+ 		for (uint16_t i = 0; i < node->extraDataSize; i++) {
+-			logger::info(
++			dumpLine(
+ 				"{} {}",
+ 				node->extra[i]->GetRTTI()->name,
+ 				node->extra[i]->name);
+@@ -159,7 +107,7 @@
+ 							geometry->world.translate.z);
+ 
+ 						if (geometry->GetGeometryRuntimeData().skinInstance && geometry->GetGeometryRuntimeData().skinInstance->skinData) {
+-							for (uint32_t boneIdx = 0; boneIdx < geometry->GetGeometryRuntimeData().skinInstance->skinData->bones; boneIdx++) {
++							for (uint32_t boneIdx = 0; boneIdx < geometry->GetGeometryRuntimeData().skinInstance->skinData->GetBoneCount(); boneIdx++) {
+ 								auto bone = geometry->GetGeometryRuntimeData().skinInstance->bones[boneIdx];
+ 								logger::info(
+ 									"Bone {} - {} {} [{:.2f}, {:.2f}, {:.2f}]",
+@@ -178,25 +126,24 @@
+ 							if (lightingShader) {
+ 								RE::BSLightingShaderMaterial* material = static_cast<RE::BSLightingShaderMaterial*>(lightingShader->material);
+ 
+-								for (int texIdx = 0; texIdx < RE::BSTextureSet::Textures::kTotal; ++texIdx) {
+-									RE::BSTextureSet::Textures::Texture textureID = static_cast<RE::BSTextureSet::Textures::Texture>(texIdx);
+-
+-									const char* texturePath = material->textureSet->GetTexturePath(textureID);
+-									if (!texturePath) {
+-										continue;
+-									}
+-
+-									const char* textureName = "";
+-									RE::NiSourceTexturePtr* texture = GetTextureFromIndex(material, textureID);
+-									if (texture && texture->get()) {
+-										textureName = texture->get()->name.c_str();
++								if (material) {
++									// GetTextures is the game's own polymorphic accessor: each material subtype fills
++									// in its loaded texture objects itself, so we never cast to a subtype (the old
++									// helper did, and mis-cast a glowmap material to a Facegen one -> garbage deref ->
++									// CTD). Zero-initialised and generously oversized so no material can overflow it
++									// and any slot the material doesn't set stays null (skipped below). We log both the
++									// texture-set PATH (authoritative) and the loaded object's runtime name per slot.
++									RE::NiSourceTexture* loaded[64] = {};
++									material->GetTextures(loaded);
++									for (std::uint32_t slot = 0; slot < RE::BSTextureSet::Textures::kTotal; ++slot) {
++										const char* path = material->textureSet ? material->textureSet->GetTexturePath(
++																					  static_cast<RE::BSTextureSet::Textures::Texture>(slot)) :
++										                                          nullptr;
++										const RE::NiSourceTexture* tex = loaded[slot];
++										const char* name = tex ? tex->name.c_str() : "";
++										if ((path && path[0]) || (name && name[0]))
++											logger::info("Texture {} - {} ({})", slot, path ? path : "", name);
+ 									}
+-
+-									logger::info(
+-										"Texture {} - {} ({})",
+-										texIdx,
+-										texturePath,
+-										textureName);
+ 								}
+ 
+ 								logger::info(
+@@ -221,6 +168,90 @@
+ 	}
+ }
+ 
++namespace hdt
++{
++	namespace
++	{
++		// The menu-visible console capture: a bounded ring buffer of recent smp-command output lines. Guarded
++		// by a mutex because `smp report` finishes on a worker thread and echoes its result from there while
++		// the render thread reads the buffer. The cap bounds memory when a whole validation report or node
++		// dump is appended (only the newest lines are kept); the menu renders it with a list clipper, so the
++		// size costs nothing per frame.
++		constexpr size_t kMenuConsoleMax = 5000;
++		std::mutex g_menuConsoleMutex;
++		std::deque<std::string> g_menuConsoleLines;
++
++		// Append one already-formatted line under the lock, evicting the oldest past the cap.
++		void menuConsolePushLine(std::string line)
++		{
++			std::lock_guard<std::mutex> lk(g_menuConsoleMutex);
++			g_menuConsoleLines.emplace_back(std::move(line));
++			while (g_menuConsoleLines.size() > kMenuConsoleMax)
++				g_menuConsoleLines.pop_front();
++		}
++	}
++
++	void smpEcho(const char* fmt, ...)
++	{
++		char buf[2048];
++		va_list ap;
++		va_start(ap, fmt);
++		const int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
++		va_end(ap);
++		if (n < 0)
++			buf[0] = '\0';
++
++		// Print to the game console exactly as before ("%s" guards a stray '%' in the formatted text).
++		if (auto* console = RE::ConsoleLog::GetSingleton())
++			console->Print("%s", buf);
++
++		// Mirror the line into the menu ring buffer, minus any leading "[Tag]" prefixes ("[HDT-SMP] ", ...):
++		// in the shared game console the tag identifies the source mod, but the menu's Output panel shows only
++		// FSMP lines, so the tag is pure noise there. Lines that don't start with '[' (e.g. indented usage
++		// lines) pass through untouched, keeping their indentation.
++		const char* p = buf;
++		while (*p == '[') {
++			const char* close = std::strchr(p, ']');
++			if (!close)
++				break;
++			p = close + 1;
++			while (*p == ' ')
++				++p;
++		}
++		menuConsolePushLine(p);
++	}
++
++	void menuConsoleAppendLines(std::string_view text)
++	{
++		// Split on '\n' (tolerating "\r\n") and push each line; no console print and no prefix stripping ---
++		// generated documents (reports, dumps, profiler tables) are appended verbatim.
++		size_t start = 0;
++		while (start <= text.size()) {
++			size_t end = text.find('\n', start);
++			if (end == std::string_view::npos)
++				end = text.size();
++			size_t len = end - start;
++			if (len > 0 && text[start + len - 1] == '\r')
++				--len;
++			if (len > 0 || end < text.size())  // keep interior blank lines, drop a trailing empty tail
++				menuConsolePushLine(std::string(text.substr(start, len)));
++			start = end + 1;
++		}
++	}
++
++	std::vector<std::string> menuConsoleSnapshot()
++	{
++		std::lock_guard<std::mutex> lk(g_menuConsoleMutex);
++		return { g_menuConsoleLines.begin(), g_menuConsoleLines.end() };
++	}
++
++	void clearMenuConsole()
++	{
++		std::lock_guard<std::mutex> lk(g_menuConsoleMutex);
++		g_menuConsoleLines.clear();
++	}
++}
++
+ void SMPDebug_PrintDetailed(bool includeItems)
+ {
+ 	static std::map<hdt::ActorManager::SkeletonState, const char*> stateStrings = {
+@@ -249,7 +280,7 @@
+ 			}
+ 		}
+ 
+-		RE::ConsoleLog::GetSingleton()->Print(
++		hdt::smpEcho(
+ 			"[HDT-SMP] %s skeleton - owner %s (refr formid %08x, base formid %08x) - %s",
+ 			skeleton.state > hdt::ActorManager::SkeletonState::e_SkeletonActive ? "active" : "inactive",
+ 			ownerName ? ownerName->GetFullName() : "unk_name",
+@@ -259,14 +290,14 @@
+ 
+ 		if (includeItems) {
+ 			for (auto armor : skeleton.getArmors()) {
+-				RE::ConsoleLog::GetSingleton()->Print(
++				hdt::smpEcho(
+ 					"[HDT-SMP] -- tracked armor addon %s, %s",
+ 					armor.armorWorn->name.c_str(),
+ 					armor.state() != hdt::ActorManager::ItemState::e_NoPhysics ? armor.state() == hdt::ActorManager::ItemState::e_Active ? "has active physics system" : "has inactive physics system" : "has no physics system");
+ 
+ 				if (armor.state() != hdt::ActorManager::ItemState::e_NoPhysics) {
+ 					for (auto mesh : armor.meshes()) {
+-						RE::ConsoleLog::GetSingleton()->Print(
++						hdt::smpEcho(
+ 							"[HDT-SMP] ---- has collision mesh %s",
+ 							mesh->m_name.c_str());
+ 					}
+@@ -275,14 +306,14 @@
+ 
+ 			if (skeleton.head.headNode) {
+ 				for (auto headPart : skeleton.head.headParts) {
+-					RE::ConsoleLog::GetSingleton()->Print(
++					hdt::smpEcho(
+ 						"[HDT-SMP] -- tracked headpart %s, %s",
+ 						headPart.headPart->name.c_str(),
+ 						headPart.state() != hdt::ActorManager::ItemState::e_NoPhysics ? headPart.state() == hdt::ActorManager::ItemState::e_Active ? "has active physics system" : "has inactive physics system" : "has no physics system");
+ 
+ 					if (headPart.state() != hdt::ActorManager::ItemState::e_NoPhysics) {
+ 						for (auto mesh : headPart.meshes()) {
+-							RE::ConsoleLog::GetSingleton()->Print("[HDT-SMP] ---- has collision mesh %s", mesh->m_name.c_str());
++							hdt::smpEcho("[HDT-SMP] ---- has collision mesh %s", mesh->m_name.c_str());
+ 						}
+ 					}
+ 				}
+@@ -314,23 +345,56 @@
+ 
+ 	logger::debug("SMPCommand: {} {} {}"sv, buffer, buffer2, buffer3);
+ 
++	return hdt::RunSMPDebugCommand(buffer, buffer2, buffer3, a_thisObj);
++}
++
++// The actual smp subcommand dispatch, split out from the console entry point (SMPDebug_Execute) so the
++// in-game menu's Commands page can run the same commands without going through the console parser. Defined
++// with a qualified name so the moved body keeps its original indentation. a_thisObj is the console's
++// targeted reference (used by "dumptree"); the menu passes the player or null.
++bool hdt::RunSMPDebugCommand(const char* buffer, const char* buffer2, const char* buffer3,
++	RE::TESObjectREFR* a_thisObj)
++{
++	if (_strnicmp(buffer, "help", MAX_PATH) == 0) {
++		hdt::smpEcho("[HDT-SMP] Available smp commands:");
++		hdt::smpEcho("  smp help");
++		hdt::smpEcho("    Show this command reference.");
++		hdt::smpEcho("  smp reset");
++		hdt::smpEcho("    Reload SMP config and reset all active physics systems.");
++		hdt::smpEcho("  smp dumptree");
++		hdt::smpEcho("    Dump the targeted reference's 3D node tree to console.");
++		hdt::smpEcho("  smp detail");
++		hdt::smpEcho("    Print detailed tracked skeleton/item diagnostics.");
++		hdt::smpEcho("  smp list");
++		hdt::smpEcho("    Print a compact tracked skeleton summary.");
++		hdt::smpEcho("  smp profile [sample_frames] [print_every_frames]");
++		hdt::smpEcho("    Toggle physics profiler capture; defaults are 240/240.");
++		hdt::smpEcho("  smp on");
++		hdt::smpEcho("    Enable SMP simulation.");
++		hdt::smpEcho("  smp off");
++		hdt::smpEcho("    Disable SMP simulation.");
++		hdt::smpEcho("  smp QueryOverride");
++		hdt::smpEcho("    Print current dynamic override data.");
++		hdt::smpEcho("  smp report [gear] [warnings]");
++		hdt::smpEcho("    Run the physics-asset validator in the background and write a report file.");
++		hdt::smpEcho("    Default: errors only (no warnings/info).");
++		hdt::smpEcho("    gear     = validate equipped gear only.");
++		hdt::smpEcho("    warnings = also include warnings and info in the report.");
++		return true;
++	}
++
+ 	if (_strnicmp(buffer, "reset", MAX_PATH) == 0) {
+ 		logger::debug("smp reset: reloading config and resetting physics world"sv);
+-		RE::ConsoleLog::GetSingleton()->Print("running full smp reset");
+-		hdt::loadConfig();
+-		hdt::logConfig();
+-
+-		const RE::MenuOpenCloseEvent e{ "", false };
+-		hdt::ActorManager::instance()->ProcessEvent(&e, nullptr);
+-		hdt::SkyrimPhysicsWorld::get()->resetSystems();
++		hdt::smpEcho("running full smp reset");
++		hdt::applyConfigReset();
+ 		return true;
+ 	}
+ 	if (_strnicmp(buffer, "dumptree", MAX_PATH) == 0) {
+ 		if (a_thisObj) {
+-			RE::ConsoleLog::GetSingleton()->Print("dumping targeted reference's node tree");
++			hdt::smpEcho("dumping targeted reference's node tree");
+ 			DumpNodeChildren(a_thisObj->Get3D1(0));
+ 		} else {
+-			RE::ConsoleLog::GetSingleton()->Print("error: you must target a reference to dump their node tree");
++			hdt::smpEcho("error: you must target a reference to dump their node tree");
+ 		}
+ 
+ 		return true;
+@@ -357,14 +421,15 @@
+ 		hdt::SkyrimPhysicsWorld::get()->setProfilerCapture(profilerCaptureRequested, sampleFrames, printFrames);
+ 
+ 		if (profilerCaptureRequested) {
+-			RE::ConsoleLog::GetSingleton()->Print(
+-				"HDT-SMP physics profiler enabled: sample %llu frames, print every %llu frames",
++			hdt::smpEcho(
++				"HDT-SMP physics profiler enabled: sample %llu frames, print every %llu frames. Results appear "
++				"here (and in the log) after that many frames of gameplay --- the game must run, not sit in a menu.",
+ 				static_cast<unsigned long long>(sampleFrames),
+ 				static_cast<unsigned long long>(printFrames));
+-			RE::ConsoleLog::GetSingleton()->Print("Check your hdtsmp64.log file for results.");
++			hdt::smpEcho("Check your hdtsmp64.log file for results.");
+ 
+ 		} else {
+-			RE::ConsoleLog::GetSingleton()->Print("HDT-SMP physics profiler disabled");
++			hdt::smpEcho("HDT-SMP physics profiler disabled");
+ 		}
+ 
+ 		return true;
+@@ -373,7 +438,7 @@
+ 	if (_strnicmp(buffer, "on", MAX_PATH) == 0) {
+ 		hdt::SkyrimPhysicsWorld::get()->disabled = false;
+ 		{
+-			RE::ConsoleLog::GetSingleton()->Print("HDT-SMP enabled");
++			hdt::smpEcho("HDT-SMP enabled");
+ 		}
+ 		return true;
+ 	}
+@@ -381,13 +446,130 @@
+ 	if (_strnicmp(buffer, "off", MAX_PATH) == 0) {
+ 		hdt::SkyrimPhysicsWorld::get()->disabled = true;
+ 		{
+-			RE::ConsoleLog::GetSingleton()->Print("HDT-SMP disabled");
++			hdt::smpEcho("HDT-SMP disabled");
+ 		}
+ 		return true;
+ 	}
+ 
+ 	if (_strnicmp(buffer, "QueryOverride", MAX_PATH) == 0) {
+-		RE::ConsoleLog::GetSingleton()->Print(hdt::Override::OverrideManager::GetSingleton()->queryOverrideData().c_str());
++		// %s guard: queryOverrideData() is data, not a format string --- a stray '%' in it would otherwise
++		// make smpEcho's vsnprintf read garbage varargs (crash / corrupt output).
++		hdt::smpEcho("%s", hdt::Override::OverrideManager::GetSingleton()->queryOverrideData().c_str());
++		return true;
++	}
++
++	if (_strnicmp(buffer, "report", MAX_PATH) == 0) {
++		static std::atomic<bool> s_validationRunning{ false };
++
++		bool gearOnly = false;
++		bool includeWarnings = false;  // default: errors only (an explicit 'warnings' opts in)
++		auto parseValidateModeArg = [&](const char* arg) {
++			if (arg[0] == '\0')
++				return true;
++			if (_stricmp(arg, "gear") == 0) {
++				gearOnly = true;
++				return true;
++			}
++			if (_stricmp(arg, "warnings") == 0) {
++				includeWarnings = true;
++				return true;
++			}
++			hdt::smpEcho("[Validator] Unknown report mode: %s", arg);
++			hdt::smpEcho("[Validator] Usage: smp report [gear] [warnings]");
++			return false;
++		};
++
++		if (!parseValidateModeArg(buffer2) || !parseValidateModeArg(buffer3))
++			return true;
++
++		if (s_validationRunning.exchange(true)) {
++			hdt::smpEcho("[Validator] Validation is already running.");
++			return true;
++		}
++		if (gearOnly && includeWarnings) {
++			hdt::smpEcho("[Validator] Equipped gear report (with warnings) started in background. Results will appear when complete.");
++		} else if (gearOnly) {
++			hdt::smpEcho("[Validator] Equipped gear report (errors only) started in background. Results will appear when complete.");
++		} else if (includeWarnings) {
++			hdt::smpEcho("[Validator] Report (with warnings) started in background. Results will appear when complete.");
++		} else {
++			hdt::smpEcho("[Validator] Report (errors only) started in background. Results will appear when complete.");
++		}
++		std::thread([gearOnly, includeWarnings]() {
++			try {
++				const char* validationLabel = gearOnly ? "Equipped gear report" : "Report";
++				std::string reportPath;
++				auto result = hdt::ValidatePhysicsAssets(
++					reportPath,
++					gearOnly,
++					includeWarnings ? hdt::ValidationReportMode::Full : hdt::ValidationReportMode::ErrorsOnly);
++				// Show the report CONTENT in the menu's Output panel, not just the fact it was generated.
++				// Only the tail that fits the menu ring buffer is appended (a full report can be tens of MB),
++				// scanned backwards so the huge file is never split line-by-line from the start. The summary
++				// and file path are echoed after it, so they stay visible at the bottom.
++				if (!reportPath.empty()) {
++					std::ifstream in(reportPath, std::ios::binary | std::ios::ate);
++					if (in) {
++						// A full report can be tens of MB, so read only a bounded tail from the end instead of
++						// the whole file, then keep at most the last kMaxReportLines of that tail.
++						constexpr std::streamoff kMaxTailBytes = 2 << 20;  // 2 MiB
++						const std::streamoff fileSize = in.tellg();
++						const bool byteTruncated = fileSize > kMaxTailBytes;
++						in.seekg(byteTruncated ? fileSize - kMaxTailBytes : 0, std::ios::beg);
++						std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++						constexpr size_t kMaxReportLines = 5000;
++						size_t lines = 0, pos = bytes.size();
++						while (pos > 0 && lines < kMaxReportLines)
++							if (bytes[--pos] == '\n')
++								++lines;
++						if (pos > 0) {
++							hdt::menuConsoleAppendLines("(report truncated here; its beginning is in the file)");
++							pos += 1;  // skip the newline the scan stopped on
++						} else if (byteTruncated) {
++							// Fewer than kMaxReportLines in the tail but the file was byte-truncated: drop the
++							// partial leading line so the panel starts on a clean line boundary.
++							hdt::menuConsoleAppendLines("(report truncated here; its beginning is in the file)");
++							const auto nl = bytes.find('\n');
++							pos = (nl == std::string::npos) ? bytes.size() : nl + 1;
++						}
++						hdt::menuConsoleAppendLines(std::string_view(bytes).substr(pos));
++					}
++				}
++				// Route through smpEcho so the summary shows in the menu's Output panel too (not just the
++				// console). errors-only is the default; 'warnings' opts into the full report (see PR #403).
++				if (includeWarnings) {
++					hdt::smpEcho(
++						"[Validator] %s complete in %.2fs: %d XML(s) found, %d passed, %d failed, %d warning(s)",
++						validationLabel,
++						result.elapsedSeconds,
++						result.totalXMLsFound, result.xmlPassCount, result.xmlErrorCount,
++						(int)result.warnings.size());
++				} else {
++					hdt::smpEcho(
++						"[Validator] %s complete in %.2fs: %d XML(s) found, %d failed (errors only)",
++						validationLabel,
++						result.elapsedSeconds,
++						result.totalXMLsFound,
++						result.xmlErrorCount);
++				}
++				if (!reportPath.empty()) {
++					if (includeWarnings) {
++						hdt::smpEcho("[Validator] Report written to: %s", reportPath.c_str());
++					} else {
++						hdt::smpEcho("[Validator] Errors-only report written to: %s", reportPath.c_str());
++					}
++				} else {
++					hdt::smpEcho("[Validator] Warning: report file could not be written");
++				}
++			} catch (const std::exception& e) {
++				hdt::smpEcho("[Validator] Report failed with error: %s", e.what());
++				logger::error("[Validator] smp report threw: {}", e.what());
++			} catch (...) {
++				hdt::smpEcho("[Validator] Report failed with an unknown error");
++				logger::error("[Validator] smp report threw an unknown exception");
++			}
++			s_validationRunning.store(false);
++		}).detach();
+ 		return true;
+ 	}
+ 
+@@ -427,13 +609,13 @@
+ 		}
+ 	}
+ 
+-	RE::ConsoleLog::GetSingleton()->Print("[HDT-SMP] tracked skeletons: %d", skeletons.size());
+-	RE::ConsoleLog::GetSingleton()->Print("[HDT-SMP] active skeletons: %d", activeSkeletons);
+-	RE::ConsoleLog::GetSingleton()->Print("[HDT-SMP] tracked armor addons: %d", armors);
+-	RE::ConsoleLog::GetSingleton()->Print("[HDT-SMP] tracked head parts: %d", headParts);
+-	RE::ConsoleLog::GetSingleton()->Print("[HDT-SMP] active armor addons: %d", activeArmors);
+-	RE::ConsoleLog::GetSingleton()->Print("[HDT-SMP] active head parts: %d", activeHeadParts);
+-	RE::ConsoleLog::GetSingleton()->Print("[HDT-SMP] active collision meshes: %d", activeCollisionMeshes);
++	hdt::smpEcho("[HDT-SMP] tracked skeletons: %d", skeletons.size());
++	hdt::smpEcho("[HDT-SMP] active skeletons: %d", activeSkeletons);
++	hdt::smpEcho("[HDT-SMP] tracked armor addons: %d", armors);
++	hdt::smpEcho("[HDT-SMP] tracked head parts: %d", headParts);
++	hdt::smpEcho("[HDT-SMP] active armor addons: %d", activeArmors);
++	hdt::smpEcho("[HDT-SMP] active head parts: %d", activeHeadParts);
++	hdt::smpEcho("[HDT-SMP] active collision meshes: %d", activeCollisionMeshes);
+ 	return true;
+ }
+ 
+@@ -495,8 +677,11 @@
+ 		break;
+ 	case SKSE::MessagingInterface::kPostPostLoad:
+ 		{
++			Hooks::InstallHighPriority();
+ 			hdt::g_pluginInterface.onPostPostLoad();
+ 			checkOldPlugins();
++			// Register our config pages with the SKSE Menu Framework, if it is installed. No-ops otherwise.
++			hdt::FSMPMenu::Register();
+ 		}
+ 		break;
+ 	}
+@@ -562,6 +747,8 @@
+ 	hdt::loadConfig();
+ 	hdt::logConfig();
+ 
++	hdt::NPCExemptions::instance()->load();
++
+ 	const auto messaging = SKSE::GetMessagingInterface();
+ 	if (!messaging->RegisterListener("SKSE", MessageHandler)) {
+ 		return false;
+@@ -593,7 +780,7 @@
+ 	//
+ 	SKSE::GetCameraEventSource()->AddEventSink(hdt::SkyrimPhysicsWorld::get());
+ 
+-	Hooks::Install();
++	Hooks::InstallLowPriority();
+ 
+ 	hdt::g_pluginInterface.init(a_skse);
+ 
+@@ -613,7 +800,7 @@
+ 
+ 		unusedCommand->functionName = "SMPDebug";
+ 		unusedCommand->shortName = "smp";
+-		unusedCommand->helpString = "smp <reset>";
++		unusedCommand->helpString = "smp <help|reset|report [gear] [warnings]>";
+ 		unusedCommand->referenceFunction = 0;
+ 		unusedCommand->numParams = 3;
+ 		unusedCommand->params = params;
